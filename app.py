@@ -455,7 +455,6 @@ left, right = st.columns(2)
 with left.expander(
     f"**View:** {current('view')}",
     key="exp_view",
-    expanded=True,
     icon=":material/bookmark:",
 ):
     view_name = bound(
