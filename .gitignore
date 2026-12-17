@@ -8,3 +8,6 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Streamlit secrets (Snowflake credentials)
+.streamlit/secrets.toml

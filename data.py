@@ -1,8 +1,12 @@
+import polars as pl
 import snowflake.snowpark.functions as F
 import streamlit as st
-from snowflake.snowpark import Column, Session, Window
+from snowflake.snowpark import Column, Window
 
-session = Session.builder.config("connection_name", "default").create()
+# Reads [connections.snowflake] from Streamlit secrets (e.g. on Streamlit Community
+# Cloud); locally, with no secrets, it falls back to the default connection in
+# ~/.snowflake/connections.toml
+session = st.connection("snowflake").session()
 
 
 SCHOOL_DISTRICT_TABLE = session.table("research_division.nces_ccd.school_districts")
@@ -10,6 +14,12 @@ ZIP_COUNTIES_TABLE = session.table("research_division.acbj.zip_counties")
 COUNTIES_TABLE = session.table("research_division.acbj.counties")
 STATES_TABLE = session.table("research_division.acbj.states")
 CBSAS_TABLE = session.table("research_division.acbj.cbsas")
+MARKETS_TABLE = session.table("research_division.acbj.markets")
+COVERAGE_COMPONENTS_TABLE = session.table(
+    "research_division.acbj.coverage_area_components"
+)
+# The national market covers every state, so it would match every district
+NATIONAL_MARKET = "bizjournals"
 
 
 def zip_geo_df():
@@ -35,8 +45,45 @@ def zip_geo_df():
         .join(metros, on="cbsa_code", how="left")
         .select(
             "zip_code",
+            "county_fips",
             F.concat_ws(F.lit(", "), "county_name", "postal_code").alias('"County"'),
             F.col("msa_name").alias('"Metro area"'),
+        )
+    )
+
+
+def district_markets_df(districts):
+    """Markets whose default coverage area includes each district's county or state.
+
+    A district can sit in more than one market, so they come back "|"-separated.
+    """
+    components = (
+        MARKETS_TABLE.join(
+            COVERAGE_COMPONENTS_TABLE,
+            (F.col("slug") == F.col("market_slug"))
+            & (F.col("area_type") == F.col("default_area_type")),
+        )
+        .filter(F.col("slug") != NATIONAL_MARKET)
+        .select(F.col("name").alias("market"), "geo_type", "geo_code")
+    )
+    return (
+        districts.select("lea_id", "county_fips")
+        .join(
+            components,
+            (
+                (F.col("geo_type") == "county")
+                & (F.col("geo_code") == F.col("county_fips"))
+            )
+            | (
+                (F.col("geo_type") == "state")
+                & (F.col("geo_code") == F.substring("county_fips", 1, 2))
+            ),
+        )
+        .group_by("lea_id")
+        .agg(
+            F.listagg("market", "|", is_distinct=True)
+            .within_group("market")
+            .alias("markets")
         )
     )
 
@@ -135,7 +182,11 @@ def load_school_districts_df():
         .select("lea_id", *basic_col.keys())
         .join(zip_geo_df(), on=F.col("ZIP") == F.col("zip_code"), how="left")
         .drop("zip_code")
-        .rename(basic_col)
+    )
+    basic_cte = (
+        basic_cte.join(district_markets_df(basic_cte), on="lea_id", how="left")
+        .drop("county_fips")
+        .rename({**basic_col, "MARKETS": '"Markets"'})
     )
 
     data_cte = (
@@ -163,4 +214,4 @@ def load_school_districts_df():
         .rename("LEA_ID", '"LEA ID"')
     )
 
-    return df.to_polars()
+    return df.to_polars().with_columns(pl.col("Markets").str.split("|"))

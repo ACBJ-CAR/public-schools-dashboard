@@ -25,6 +25,7 @@ MEASURES = [
     "Operational non-charter schools",
 ]
 HORIZONS = ["1y", "5y", "10y"]
+EXTRA_COLS = ["District type", "Markets", "County", "Metro area"]
 # Calculations shown for each comparison year: label -> (widget key, column suffix)
 CALCULATIONS = {
     "Past value": ("calc_past", " ago"),
@@ -295,9 +296,18 @@ def total_tiles(
     return tiles
 
 
+def flatten_lists(frame: pl.DataFrame) -> pl.DataFrame:
+    """CSV and Excel can't hold list columns, so join them into text."""
+    return frame.with_columns(
+        pl.col(c).list.join("; ")
+        for c, dtype in frame.schema.items()
+        if isinstance(dtype, pl.List)
+    )
+
+
 def to_excel(frame: pl.DataFrame) -> bytes:
     buffer = io.BytesIO()
-    frame.write_excel(buffer, worksheet="School districts", autofit=True)
+    flatten_lists(frame).write_excel(buffer, worksheet="School districts", autofit=True)
     return buffer.getvalue()
 
 
@@ -318,13 +328,14 @@ DEFAULTS = {
     "rule_horizon": "5y",
     **{f"rule_{i}_measure": m for i, m in enumerate(["Enrollment", "Teacher FTEs"])},
     **{f"rule_{i}_direction": "Any" for i in range(RULE_SLOTS)},
+    "markets": [],
     "states": [],
     "metros": [],
     "counties": [],
     "district_types": REGULAR_TYPES,
     "districts": [],
     "min_enrollment": 1_000,
-    **{f"show_{c}": False for c in ["District type", "County", "Metro area"]},
+    **{f"show_{c}": False for c in EXTRA_COLS},
     **{key: True for key, _ in CALCULATIONS.values()},
 }
 
@@ -401,6 +412,7 @@ rule_summary = [
     if current(f"rule_{i}_direction") != "Any"
 ]
 filter_summary = [
+    summarize(current("markets"), "markets", 1),
     summarize(current("states"), "states"),
     summarize(current("metros"), "metro areas", 1),
     summarize(current("counties"), "counties", 1),
@@ -418,11 +430,7 @@ column_summary = [
         if not shown_horizons or len(shown_calcs) == len(CALCULATIONS)
         else ", ".join(c.lower() for c in shown_calcs) or "no calculations"
     ),
-    *[
-        c.lower()
-        for c in ["District type", "County", "Metro area"]
-        if current(f"show_{c}")
-    ],
+    *[c.lower() for c in EXTRA_COLS if current(f"show_{c}")],
 ]
 sort_summary = (
     f"{current('sort_measure')}, "
@@ -504,6 +512,19 @@ with left.expander(
     key="exp_filters",
     icon=":material/filter_alt:",
 ):
+    selected_markets = bound(
+        st.multiselect,
+        "Market",
+        sorted(df["Markets"].explode().drop_nulls().unique().to_list()),
+        key="markets",
+        help="Districts in the market's default coverage area, matched by county "
+        "(or state, for regional markets). A district can be in more than one market.",
+    )
+    if selected_markets:
+        df = df.filter(
+            pl.col("Markets").list.set_intersection(selected_markets).list.len() > 0
+        )
+
     selected_states = bound(st.multiselect, "State", options(df, "State"), key="states")
     if selected_states:
         df = df.filter(pl.col("State").is_in(selected_states))
@@ -597,11 +618,7 @@ with right.expander(
         ]
     st.markdown("Also show")
     with st.container(horizontal=True):
-        extra_cols = [
-            c
-            for c in ["District type", "County", "Metro area"]
-            if bound(st.checkbox, c, key=f"show_{c}")
-        ]
+        extra_cols = [c for c in EXTRA_COLS if bound(st.checkbox, c, key=f"show_{c}")]
 
 with right.expander(
     f"**Sort:** {sort_summary}", key="exp_sort", icon=":material/sort:"
@@ -689,7 +706,7 @@ with export_card:
     )
     st.download_button(
         "Download CSV",
-        lambda: export_df.write_csv().encode("utf-8"),
+        lambda: flatten_lists(export_df).write_csv().encode("utf-8"),
         file_name=f"{file_stem}.csv",
         mime="text/csv",
         on_click="ignore",
@@ -751,6 +768,7 @@ st.dataframe(
         "District type": st.column_config.MultiselectColumn(
             "District type", options=TYPE_LABELS, color="auto", help=TYPE_HELP
         ),
+        "Markets": st.column_config.ListColumn("Markets"),
         **{
             c: st.column_config.NumberColumn(format=number_format(c))
             for c in metric_cols
