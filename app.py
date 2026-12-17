@@ -1,621 +1,774 @@
-"""U.S. public school district enrollment and staffing trends (FY26 vs 1, 5 and 10 years earlier).
+import io
+from urllib.parse import urlencode
 
-Run with: uv run streamlit run app.py
-Source: RESEARCH_DIVISION.NCES_CCD.SCHOOL_DISTRICTS (NCES Common Core of Data, LEA universe survey).
-"""
-
-import os
-import re
-
-import altair as alt
 import polars as pl
 import streamlit as st
 
-SOURCE_TABLE = "RESEARCH_DIVISION.NCES_CCD.SCHOOL_DISTRICTS"
-CONNECTION_NAME = os.environ.get("SNOWFLAKE_CONNECTION_NAME", "default")
+from data import load_school_districts_df, most_recent_year
 
-# FY26 is the 2025-26 school year; each horizon is a fixed school year before it.
-CURRENT_YEAR = "2025-2026"
-HORIZONS = {1: "2024-2025", 5: "2020-2021", 10: "2015-2016"}
-YEAR_LABELS = {"NOW": "2025-26", "1Y": "2024-25", "5Y": "2020-21", "10Y": "2015-16"}
+st.set_page_config(
+    page_title="School districts",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
 
-TYPE_LABELS = {
-    "1": "Regular",
-    "2": "Regular (supervisory union)",
-    "7": "Independent charter",
+ID_COLS = ["Name", "City", "State"]
+ENR_NOW = f"Enrollment, {most_recent_year}"
+
+MEASURES = [
+    "Enrollment",
+    "Teacher FTEs",
+    "Pupil teacher ratio",
+    "Total staff FTEs",
+    "Operational schools",
+    "Operational charter schools",
+    "Operational non-charter schools",
+]
+HORIZONS = ["1y", "5y", "10y"]
+# Calculations shown for each comparison year: label -> (widget key, column suffix)
+CALCULATIONS = {
+    "Past value": ("calc_past", " ago"),
+    "Change": ("calc_change", " change"),
+    "% change": ("calc_pct", " % change"),
 }
-REGULAR_TYPES = ["Regular", "Regular (supervisory union)"]
-CHARTER_TYPE = "Independent charter"
-TYPE_COLORS = ["#4c78a8", "#72b7b2", "#f58518"]  # same order as TYPE_LABELS
 
-# metric key -> source column
-METRICS = {
-    "ENR": "TOTAL_STUDENT_COUNT",
-    "TCH": "TEACHER_FTE",
-    "FTE": "TOTAL_FTE",
-    "PTR": "STUDENT_TEACHER_RATIO",
+# NCES LEA type -> (short label, description)
+DISTRICT_TYPES = {
+    "Regular public school district that is not a component of a supervisory union": (
+        "Regular",
+        "A standard local school district.",
+    ),
+    "Regular public school district that is a component of a supervisory union": (
+        "Regular (union member)",
+        "A regular district that shares administration with others through a supervisory union.",
+    ),
+    "Supervisory union": (
+        "Supervisory union",
+        "An administrative body serving a group of member districts.",
+    ),
+    "Service agency": (
+        "Service agency",
+        "A regional agency providing shared services, such as special education, to districts.",
+    ),
+    "State operated agency": (
+        "State agency",
+        "Schools run directly by the state, such as schools for the deaf or juvenile justice.",
+    ),
+    "Federal operated agency": (
+        "Federal agency",
+        "Schools run by a federal agency, such as the Department of Defense or Bureau of Indian Education.",
+    ),
+    "Independent charter district": (
+        "Charter",
+        "A charter school or network that is its own district.",
+    ),
+    "Other local education agency": (
+        "Other",
+        "A local education agency that fits none of the other types.",
+    ),
+    "Specialized public school district": (
+        "Specialized",
+        "A district serving a special population, such as career-technical or special education.",
+    ),
 }
+TYPE_LABELS = [label for label, _ in DISTRICT_TYPES.values()]
+TYPE_HELP = "\n".join(
+    f"- **{label}:** {desc}" for label, desc in DISTRICT_TYPES.values()
+)
+REGULAR_TYPES = ["Regular", "Regular (union member)"]
 
-st.set_page_config(page_title="School District Enrollment & Staffing", layout="wide")
-
-
-# ---------------------------------------------------------------- name cleanup
-
-ACRONYMS = {
-    "ISD",
-    "CISD",
-    "MISD",
-    "USD",
-    "CUSD",
-    "JUSD",
-    "UHSD",
-    "UESD",
-    "CSD",
-    "SD",
-    "UFSD",
-    "CCSD",
-    "PSD",
-    "ESD",
-    "HSD",
-    "SAU",
-    "RSU",
-    "MSAD",
-    "KIPP",
-    "STEM",
-    "II",
-    "III",
-    "IV",
-    "VI",
-    "VII",
-    "VIII",
-    "IX",
-    "XI",
-    "XII",
+SORT_VALUES = {
+    "Current": "",
+    "Past": " ago",
+    "Change": " change",
+    "% change": " % change",
 }
-SMALL_WORDS = {"of", "the", "and", "at", "in", "for", "on", "a", "an", "to", "by"}
+ORDERS = ["Descending", "Ascending"]
+
+DIRECTIONS = ["Any", "Up", "Down"]
+RULE_SLOTS = 2
 
 
-def _fix_word(word: str, first: bool) -> str:
-    lower = word.lower()
-    if lower.upper() in ACRONYMS:
-        return lower.upper()
-    if any(ch.isdigit() for ch in word):
-        return word.upper()  # e.g. "12j" -> "12J"
-    if lower in SMALL_WORDS and not first:
-        return lower
-    if lower.startswith("mc") and len(lower) > 2:
-        return "Mc" + lower[2:].capitalize()
-    if len(lower) > 2 and lower[1] == "'":
-        return lower[0].upper() + "'" + lower[2:].capitalize()  # O'Neill
-    return lower[0].upper() + lower[1:]
-
-
-def title_case(name: str | None) -> str | None:
-    if not name:
-        return name
-    pos = {"i": 0}
-
-    def repl(m: re.Match) -> str:
-        out = _fix_word(m.group(0), pos["i"] == 0)
-        pos["i"] += 1
-        return out
-
-    return re.sub(r"[A-Za-z0-9']+", repl, name)
-
-
-# ---------------------------------------------------------------- data
-
-
-def _pivot_sql() -> str:
-    years = {"NOW": CURRENT_YEAR} | {f"{h}Y": y for h, y in HORIZONS.items()}
-    year_list = ", ".join(f"'{y}'" for y in years.values())
-    cols = []
-    for key, src in METRICS.items():
-        cast = "INT" if key == "ENR" else "FLOAT"
-        for suffix, year in years.items():
-            cols.append(
-                f"    MAX(IFF(SCHOOL_YEAR = '{year}', {src}, NULL))::{cast} AS {key}_{suffix}"
-            )
-    return f"""SELECT
-    LEA_ID,
-    MAX(IFF(SCHOOL_YEAR = '{CURRENT_YEAR}', NAME, NULL)) AS NAME,
-    MAX(IFF(SCHOOL_YEAR = '{CURRENT_YEAR}', CITY, NULL)) AS CITY,
-    MAX(IFF(SCHOOL_YEAR = '{CURRENT_YEAR}', STATE, NULL)) AS STATE,
-    MAX(IFF(SCHOOL_YEAR = '{CURRENT_YEAR}', LEA_TYPE_CODE, NULL)) AS TYPE_CODE,
-{",\n".join(cols)}
-FROM {SOURCE_TABLE}
-WHERE
-    SCHOOL_YEAR IN ({year_list})
-GROUP BY
-    LEA_ID
-HAVING
-    MAX(IFF(SCHOOL_YEAR = '{CURRENT_YEAR}', LEA_TYPE_CODE, NULL)) IN ('1', '2', '7')"""
-
-
-@st.cache_data(ttl=24 * 3600, show_spinner="Loading district data from Snowflake...")
-def load_districts() -> pl.DataFrame:
-    """One row per FY26 district with each metric at the four time points.
-
-    Identifiers and district type come from the current year; a district missing
-    from an earlier year has nulls for that year.
-    """
-    conn = st.connection(CONNECTION_NAME, type="snowflake")
-    df = pl.from_pandas(conn.query(_pivot_sql(), ttl=24 * 3600))
-    df = df.with_columns(
-        pl.col("NAME").map_elements(title_case, return_dtype=pl.String),
-        pl.col("TYPE_CODE").replace_strict(TYPE_LABELS).alias("TYPE"),
-    )
-    return add_changes(df)
-
-
-def add_changes(df: pl.DataFrame) -> pl.DataFrame:
-    """Absolute and % change vs each horizon, computed against that horizon's own value."""
-    exprs = []
-    for key in METRICS:
-        for h in HORIZONS:
-            then = pl.col(f"{key}_{h}Y")
-            chg = pl.col(f"{key}_NOW") - then
-            exprs.append(chg.alias(f"{key}_CHG_{h}Y"))
-            exprs.append(
-                pl.when(then > 0)
-                .then(chg / then)
-                .otherwise(None)
-                .alias(f"{key}_PCT_{h}Y")
-            )
-    return df.with_columns(exprs)
-
-
-# ---------------------------------------------------------------- formatting helpers
-
-
-def fmt_millions(v: float) -> str:
-    return f"{v / 1e6:,.2f}M"
-
-
-def fmt_count(v: float) -> str:
-    return f"{v:,.0f}"
-
-
-def delta_line(label: str, now: float, then: float | None, fmt) -> str:
-    if then is None or then == 0:
-        return f"vs {label}: n/a"
-    chg = now - then
-    pct = chg / then
-    color = "green" if chg > 0 else "red" if chg < 0 else "gray"
-    sign = "+" if chg > 0 else "-" if chg < 0 else ""
-    return f":{color}[{sign}{fmt(abs(chg))} ({pct:+.1%})] vs {label}"
-
-
-def type_badges(df: pl.DataFrame) -> pl.DataFrame:
-    """Wrap TYPE in a one-item list so it renders as a colored badge."""
-    return df.with_columns(pl.concat_list(pl.col("TYPE")).alias("TYPE"))
-
-
-def column_config(df: pl.DataFrame) -> dict:
-    cfg = {
-        "NAME": st.column_config.TextColumn("District", pinned=True),
-        "CITY": st.column_config.TextColumn("City"),
-        "STATE": st.column_config.TextColumn("State"),
-        "TYPE": st.column_config.MultiselectColumn(
-            "Type", options=list(TYPE_LABELS.values()), color=TYPE_COLORS
-        ),
+def view(topics, horizons, sort, rules, rule_horizon):
+    return {
+        "topics": topics,
+        "horizons": horizons,
+        "sort": sort,
+        "rules": rules + [("Teacher FTEs", "Any")] * (RULE_SLOTS - len(rules)),
+        "rule_horizon": rule_horizon,
     }
-    names = {"ENR": "Enrollment", "TCH": "Teacher FTE"}
-    for col in df.columns:
-        m = re.fullmatch(r"(ENR|TCH)_(NOW|1Y|5Y|10Y|CHG_\d+Y|PCT_\d+Y)", col)
-        if not m:
-            continue
-        key, part = m.groups()
-        base = names[key]
-        num_fmt = "localized" if key == "ENR" else "%.1f"
-        if part == "NOW":
-            cfg[col] = st.column_config.NumberColumn(
-                f"{base} {YEAR_LABELS['NOW']}", format=num_fmt
-            )
-        elif part in YEAR_LABELS:
-            cfg[col] = st.column_config.NumberColumn(
-                f"{base} {YEAR_LABELS[part]}", format=num_fmt
-            )
-        elif part.startswith("CHG"):
-            h = part.split("_")[1]
-            cfg[col] = st.column_config.NumberColumn(
-                f"{base} chg {h.lower()}", format=num_fmt
-            )
+
+
+# Predefined views, adapted from the ranked tables in the original dashboard.
+# Each view's row filter is shown and editable in the Conditions card.
+VIEWS = {
+    "Custom": None,
+    "Enrollment decliners": view(
+        ["Enrollment"],
+        ["10y"],
+        ("Enrollment", "Change", "10y", "Ascending"),
+        [("Enrollment", "Down")],
+        "10y",
+    ),
+    "Enrollment gainers": view(
+        ["Enrollment"],
+        ["10y"],
+        ("Enrollment", "Change", "10y", "Descending"),
+        [("Enrollment", "Up")],
+        "10y",
+    ),
+    "Teacher declines": view(
+        ["Enrollment", "Teacher FTEs"],
+        ["5y"],
+        ("Teacher FTEs", "Change", "5y", "Ascending"),
+        [("Teacher FTEs", "Down")],
+        "5y",
+    ),
+    "Enrollment up, teachers down": view(
+        ["Enrollment", "Teacher FTEs"],
+        ["5y"],
+        ("Teacher FTEs", "Change", "5y", "Ascending"),
+        [("Enrollment", "Up"), ("Teacher FTEs", "Down")],
+        "5y",
+    ),
+    "School decliners": view(
+        ["Operational schools", "Enrollment"],
+        ["10y"],
+        ("Operational schools", "Change", "10y", "Ascending"),
+        [("Operational schools", "Down")],
+        "10y",
+    ),
+    "School gainers": view(
+        ["Operational schools", "Enrollment"],
+        ["10y"],
+        ("Operational schools", "Change", "10y", "Descending"),
+        [("Operational schools", "Up")],
+        "10y",
+    ),
+}
+
+
+# Shown under each option in the View expander
+VIEW_DESCRIPTIONS = {
+    "Custom": "Set your own conditions, columns and sort.",
+    "Enrollment decliners": "Districts that lost students over 10 years, biggest losses first.",
+    "Enrollment gainers": "Districts that added students over 10 years, biggest gains first.",
+    "Teacher declines": "Districts that lost teachers (FTEs) over 5 years, biggest losses first.",
+    "Enrollment up, teachers down": "Districts that added students but lost teachers over 5 years, biggest teacher losses first.",
+    "School decliners": "Districts with fewer operational schools than 10 years ago, biggest drops first.",
+    "School gainers": "Districts with more operational schools than 10 years ago, biggest increases first.",
+}
+
+
+def apply_view():
+    selected = VIEWS[st.session_state.view]
+    if selected is None:
+        return
+    st.session_state.topics = selected["topics"]
+    for h in HORIZONS:
+        st.session_state[f"h_{h}"] = h in selected["horizons"]
+    (
+        st.session_state.sort_measure,
+        st.session_state.sort_value,
+        st.session_state.sort_horizon,
+        st.session_state.order,
+    ) = selected["sort"]
+    st.session_state.rule_horizon = selected["rule_horizon"]
+    for i, (measure, direction) in enumerate(selected["rules"]):
+        st.session_state[f"rule_{i}_measure"] = measure
+        st.session_state[f"rule_{i}_direction"] = direction
+
+
+def to_custom():
+    st.session_state.view = "Custom"
+
+
+def number_format(col: str) -> str:
+    if "% change" in col:
+        return "percent"
+    if col.startswith("Pupil teacher ratio"):
+        return "%.1f"
+    return "localized"
+
+
+# Topics that can be added up across districts -> how a total is described
+TOTAL_NOUNS = {
+    "Enrollment": "students",
+    "Teacher FTEs": "teacher FTEs",
+    "Total staff FTEs": "staff FTEs",
+    "Operational schools": "schools",
+    "Operational charter schools": "charter schools",
+    "Operational non-charter schools": "non-charter schools",
+}
+
+
+def compact(value: float) -> str:
+    for size, suffix in ((1e6, "M"), (1e3, "K")):
+        if abs(value) >= size:
+            return f"{value / size:.1f}{suffix}"
+    return f"{value:,.0f}"
+
+
+def like_for_like(frame: pl.DataFrame, col: str, past_col: str) -> tuple[float, float]:
+    """Current and past totals over districts that reported in both years."""
+    both = frame.filter(pl.col(col).is_not_null() & pl.col(past_col).is_not_null())
+    return float(both[col].sum()), float(both[past_col].sum())
+
+
+def fmt_change(change: float, points: bool = False) -> str:
+    return f"{change:+.1f} pts" if points else f"{change:+.1%}"
+
+
+def delta_badge(change: float, horizon: str, points: bool = False) -> str:
+    if abs(change) < (0.05 if points else 0.0005):
+        return f":gray-badge[:material/remove: flat vs {horizon}]"
+    color, arrow = (
+        ("green", "arrow_upward") if change > 0 else ("red", "arrow_downward")
+    )
+    return (
+        f":{color}-badge[:material/{arrow}: {fmt_change(change, points)} vs {horizon}]"
+    )
+
+
+def total_tiles(
+    frame: pl.DataFrame, measures: list[str], horizons: list[str]
+) -> list[tuple[str, str | None]]:
+    """One tile per topic: the current total, a badge for the longest horizon
+    checked, and a tooltip with the change over 1, 5 and 10 years."""
+    tiles: list[tuple[str, str | None]] = [(f"**{frame.height:,}** districts", None)]
+    for m in measures:
+        now_col = f"{m}, {most_recent_year}"
+        points = m == "Pupil teacher ratio"
+        # horizon -> (relative change, or points for the ratio; tooltip text)
+        changes: dict[str, tuple[float, str]] = {}
+        mean = frame[now_col].mean()
+        average = (
+            f"{float(mean):,.0f}"
+            if mean is not None and mean >= 100
+            else (f"{float(mean):,.1f}" if mean is not None else "—")
+        )
+        if m in TOTAL_NOUNS:
+            value = f"**{compact(float(frame[now_col].sum()))}** {TOTAL_NOUNS[m]}"
+            average += f" {TOTAL_NOUNS[m]}"
+            for h in HORIZONS:
+                now, past = like_for_like(frame, now_col, f"{m}, {h} ago")
+                if past:
+                    diff = now - past
+                    sign = "+" if diff >= 0 else "-"
+                    changes[h] = (
+                        now / past - 1,
+                        f"{now / past - 1:+.1%} ({sign}{compact(abs(diff))})",
+                    )
+        elif points:
+            # Combined ratio: total students per total teacher FTE
+            def ratio(year_suffix: str) -> float | None:
+                enr, tch = like_for_like(
+                    frame,
+                    f"Enrollment, {year_suffix}",
+                    f"Teacher FTEs, {year_suffix}",
+                )
+                return enr / tch if tch else None
+
+            current = ratio(most_recent_year)
+            if current is None:
+                continue
+            value = f"**{current:.1f}** students per teacher"
+            for h in HORIZONS:
+                if (past := ratio(f"{h} ago")) is not None:
+                    changes[h] = (
+                        current - past,
+                        fmt_change(current - past, points=True),
+                    )
         else:
-            h = part.split("_")[1]
-            cfg[col] = st.column_config.NumberColumn(
-                f"{base} % chg {h.lower()}", format="percent"
-            )
-    return cfg
+            continue
+        shown_h = next((h for h in reversed(horizons) if h in changes), None)
+        badge = (
+            f"  \n{delta_badge(changes[shown_h][0], shown_h, points)}"
+            if shown_h
+            else ""
+        )
+        tooltip = "  \n".join(
+            [f"vs {horizon_label(h)} ago: {text}" for h, (_, text) in changes.items()]
+            + [f"Average per district: {average}"]
+        )
+        tiles.append((value + badge, tooltip))
+    return tiles
 
 
-def show_table(
-    df: pl.DataFrame, columns: list[str], key: str, top_n: int, file_name: str
+def to_excel(frame: pl.DataFrame) -> bytes:
+    buffer = io.BytesIO()
+    frame.write_excel(buffer, worksheet="School districts", autofit=True)
+    return buffer.getvalue()
+
+
+def options(frame: pl.DataFrame, col: str) -> list[str]:
+    return sorted(frame[col].drop_nulls().unique().to_list())
+
+
+DEFAULTS = {
+    "view": "Custom",
+    "topics": ["Enrollment"],
+    "h_1y": False,
+    "h_5y": True,
+    "h_10y": False,
+    "sort_measure": "Enrollment",
+    "sort_value": "Change",
+    "sort_horizon": "5y",
+    "order": "Descending",
+    "rule_horizon": "5y",
+    **{f"rule_{i}_measure": m for i, m in enumerate(["Enrollment", "Teacher FTEs"])},
+    **{f"rule_{i}_direction": "Any" for i in range(RULE_SLOTS)},
+    "states": [],
+    "metros": [],
+    "counties": [],
+    "district_types": REGULAR_TYPES,
+    "districts": [],
+    "min_enrollment": 1_000,
+    **{f"show_{c}": False for c in ["District type", "County", "Metro area"]},
+    **{key: True for key, _ in CALCULATIONS.values()},
+}
+
+
+def current(key: str):
+    """A bound widget's value before it renders: Session State, then the URL, then its default."""
+    default = DEFAULTS[key]
+    if key in st.session_state:
+        return st.session_state[key]
+    if key not in st.query_params:
+        return default
+    if isinstance(default, list):
+        return st.query_params.get_all(key)
+    value = st.query_params[key]
+    if isinstance(default, bool):
+        return value == "true"
+    if isinstance(default, int):
+        return int(value) if value.isdigit() else default
+    return value
+
+
+def bound(widget, label, *args, key: str, **kwargs):
+    """Render a widget synced to the URL, taking its default from DEFAULTS.
+
+    current(), restore_defaults() and URL loading all read the same DEFAULTS entry.
+    """
+    default = DEFAULTS[key]
+    if widget in (st.radio, st.selectbox):
+        kwargs["index"] = list(args[0]).index(default)
+    elif widget is st.multiselect:
+        kwargs["default"] = default
+    else:
+        kwargs["value"] = default
+    return widget(label, *args, key=key, bind="query-params", **kwargs)
+
+
+df = load_school_districts_df().with_columns(
+    pl.col("LEA Type")
+    .replace_strict({k: v[0] for k, v in DISTRICT_TYPES.items()}, default=None)
+    .alias("District type")
+)
+
+with (
+    st.container(horizontal=True, horizontal_alignment="center"),
+    st.container(width=800),
 ):
-    """Sortable top-N table plus a CSV download of the full ranked list."""
-    full = df.select(columns)
-    shown = type_badges(full.head(top_n))
-    st.dataframe(
-        shown,
-        column_config=column_config(shown),
-        hide_index=True,
-        width="stretch",
-        key=f"tbl-{key}",
+    st.title("U.S. public school districts", width="content")
+    st.markdown(
+        "This app provides enrolllment, employment and operational schools demographics for public school districts, including independent charter schools.",
+        # width="content",
+    )
+
+    st.markdown(
+        "**Quick start**: Select a predefined view or create your own view by clicking on the options below."
+    )
+
+
+def summarize(items: list[str], noun: str, limit: int = 2) -> str:
+    if len(items) <= limit:
+        return ", ".join(items)
+    return f"{len(items)} {noun}"
+
+
+def horizon_label(h: str) -> str:
+    n = h.removesuffix("y")
+    return f"{n} year" if n == "1" else f"{n} years"
+
+
+# Expander labels summarize the current settings, read from Session State
+# because the labels are drawn before the widgets inside them
+rule_summary = [
+    f"{current(f'rule_{i}_measure')} {current(f'rule_{i}_direction').lower()}"
+    for i in range(RULE_SLOTS)
+    if current(f"rule_{i}_direction") != "Any"
+]
+filter_summary = [
+    summarize(current("states"), "states"),
+    summarize(current("metros"), "metro areas", 1),
+    summarize(current("counties"), "counties", 1),
+    summarize(current("district_types"), "district types"),
+    summarize(current("districts"), "districts", 1),
+    f"{current('min_enrollment'):,}+ students" if current("min_enrollment") else "",
+]
+shown_horizons = [h for h in HORIZONS if current(f"h_{h}")]
+shown_calcs = [label for label, (key, _) in CALCULATIONS.items() if current(key)]
+column_summary = [
+    summarize(current("topics"), "topics") or "Enrollment",
+    "vs " + ", ".join(shown_horizons) if shown_horizons else "current year only",
+    (
+        ""
+        if not shown_horizons or len(shown_calcs) == len(CALCULATIONS)
+        else ", ".join(c.lower() for c in shown_calcs) or "no calculations"
+    ),
+    *[
+        c.lower()
+        for c in ["District type", "County", "Metro area"]
+        if current(f"show_{c}")
+    ],
+]
+sort_summary = (
+    f"{current('sort_measure')}, "
+    + (
+        "current"
+        if current("sort_value") == "Current"
+        else f"{current('sort_horizon')} {current('sort_value').lower()}"
+    )
+    + (" ↓" if current("order") == "Descending" else " ↑")
+)
+
+
+def restore_defaults():
+    # Bound params equal to their widget's default are dropped, which clears the URL
+    for key, value in DEFAULTS.items():
+        st.session_state[key] = value
+
+
+# Two columns of expanders, each stacking independently
+left, right = st.columns(2)
+
+with left.expander(
+    f"**View:** {current('view')}",
+    key="exp_view",
+    expanded=True,
+    icon=":material/bookmark:",
+):
+    view_name = bound(
+        st.radio,
+        "Predefined view",
+        list(VIEWS),
+        captions=[VIEW_DESCRIPTIONS[v] for v in VIEWS],
+        key="view",
+        on_change=apply_view,
+        label_visibility="collapsed",
+    )
+
+with left.expander(
+    (
+        f"**Conditions:** {' and '.join(rule_summary)} over {horizon_label(current('rule_horizon'))}"
+        if rule_summary
+        else "**Conditions:** none"
+    ),
+    key="exp_conditions",
+    icon=":material/rule:",
+):
+    rule_horizon = bound(
+        st.radio,
+        "Change over",
+        HORIZONS,
+        horizontal=True,
+        key="rule_horizon",
+        on_change=to_custom,
+    )
+    rules = []
+    for i in range(RULE_SLOTS):
+        with st.container(horizontal=True, vertical_alignment="bottom"):
+            measure = bound(
+                st.selectbox,
+                f"Metric {i + 1}",
+                MEASURES,
+                key=f"rule_{i}_measure",
+                on_change=to_custom,
+            )
+            rule_direction = bound(
+                st.radio,
+                f"Direction {i + 1}",
+                DIRECTIONS,
+                horizontal=True,
+                key=f"rule_{i}_direction",
+                on_change=to_custom,
+                label_visibility="collapsed",
+            )
+        if rule_direction != "Any":
+            rules.append((measure, rule_direction))
+
+with left.expander(
+    "**Filters:** " + (" · ".join(f for f in filter_summary if f) or "none"),
+    key="exp_filters",
+    icon=":material/filter_alt:",
+):
+    selected_states = bound(st.multiselect, "State", options(df, "State"), key="states")
+    if selected_states:
+        df = df.filter(pl.col("State").is_in(selected_states))
+
+    selected_metros = bound(
+        st.multiselect,
+        "Metro area",
+        options(df, "Metro area"),
+        key="metros",
+    )
+    if selected_metros:
+        df = df.filter(pl.col("Metro area").is_in(selected_metros))
+
+    selected_counties = bound(
+        st.multiselect,
+        "County",
+        options(df, "County"),
+        key="counties",
+    )
+    if selected_counties:
+        df = df.filter(pl.col("County").is_in(selected_counties))
+
+    selected_types = bound(
+        st.multiselect,
+        "District type",
+        TYPE_LABELS,
+        key="district_types",
+        help=TYPE_HELP,
+    )
+    if selected_types:
+        df = df.filter(pl.col("District type").is_in(selected_types))
+
+    selected_districts = bound(
+        st.multiselect,
+        "District",
+        options(df, "Name"),
+        key="districts",
+    )
+    if selected_districts:
+        df = df.filter(pl.col("Name").is_in(selected_districts))
+
+    min_enrollment = bound(
+        st.number_input,
+        f"Minimum enrollment, {most_recent_year}",
+        min_value=0,
+        step=500,
+        key="min_enrollment",
+    )
+    df = df.filter(pl.col(ENR_NOW) >= min_enrollment)
+
+with right.expander(
+    "**Columns:** " + " · ".join(c for c in column_summary if c),
+    key="exp_columns",
+    icon=":material/view_column:",
+):
+    topics = bound(
+        st.multiselect,
+        "Topics",
+        MEASURES,
+        key="topics",
+        on_change=to_custom,
+    )
+    st.markdown("Compare with")
+    with st.container(horizontal=True):
+        horizons = [
+            h
+            for h in HORIZONS
+            if bound(
+                st.checkbox,
+                f"{horizon_label(h)} ago",
+                key=f"h_{h}",
+                on_change=to_custom,
+            )
+        ]
+    st.markdown("Calculations")
+    with st.container(horizontal=True):
+        suffixes = [
+            suffix
+            for label, (key, suffix) in CALCULATIONS.items()
+            if bound(
+                st.checkbox,
+                label,
+                key=key,
+                disabled=not horizons,
+                help=(
+                    "Shown for each comparison year checked above."
+                    if label == "Past value"
+                    else None
+                ),
+            )
+        ]
+    st.markdown("Also show")
+    with st.container(horizontal=True):
+        extra_cols = [
+            c
+            for c in ["District type", "County", "Metro area"]
+            if bound(st.checkbox, c, key=f"show_{c}")
+        ]
+
+with right.expander(
+    f"**Sort:** {sort_summary}", key="exp_sort", icon=":material/sort:"
+):
+    sort_measure = bound(
+        st.selectbox,
+        "Sort by",
+        MEASURES,
+        key="sort_measure",
+        on_change=to_custom,
+    )
+    sort_value = bound(
+        st.radio,
+        "Value",
+        list(SORT_VALUES),
+        horizontal=True,
+        key="sort_value",
+        on_change=to_custom,
+    )
+    sort_horizon = bound(
+        st.radio,
+        "Horizon",
+        HORIZONS,
+        horizontal=True,
+        disabled=sort_value == "Current",
+        key="sort_horizon",
+        on_change=to_custom,
+    )
+    order = bound(
+        st.radio,
+        "Order",
+        ORDERS,
+        horizontal=True,
+        key="order",
+        on_change=to_custom,
+    )
+
+export_card = right.expander(
+    "**Export:** CSV, Excel or link", key="exp_export", icon=":material/download:"
+)
+
+sort_by = (
+    f"{sort_measure}, {most_recent_year}"
+    if sort_value == "Current"
+    else f"{sort_measure}, {sort_horizon}{SORT_VALUES[sort_value]}"
+)
+
+# Group columns by topic; current enrollment is always shown for context
+metric_cols = [ENR_NOW]
+for m in topics:
+    metric_cols += [f"{m}, {most_recent_year}"] + [
+        f"{m}, {h}{s}" for h in horizons for s in suffixes
+    ]
+metric_cols = list(dict.fromkeys(metric_cols))
+
+view = VIEWS[view_name]
+rule_cols = [f"{m}, {rule_horizon} change" for m, _ in rules]
+for (_, rule_direction), col in zip(rules, rule_cols):
+    df = df.filter(pl.col(col) > 0 if rule_direction == "Up" else pl.col(col) < 0)
+
+# Sort before selecting, so the sort column doesn't have to be shown
+df = df.sort(sort_by, descending=order == "Descending", nulls_last=True)
+shown = df.select(ID_COLS + extra_cols + metric_cols)
+
+with export_card:
+    all_columns = st.checkbox(
+        "Include all columns",
+        key="export_all",
+        help="Export every topic, time horizon and location column, not just the ones in the table.",
+    )
+    export_df = (
+        df.drop("LEA Type").sort(
+            sort_by, descending=order == "Descending", nulls_last=True
+        )
+        if all_columns
+        else shown
+    )
+    file_stem = (
+        "school_districts"
+        if view is None
+        else view_name.lower().replace(", ", "_").replace(" ", "_")
+    )
+    st.caption(
+        f"{export_df.height:,} districts, {export_df.width} columns, with the current filters and sort."
     )
     st.download_button(
-        f"Download CSV ({full.height:,} districts)",
-        full.write_csv().encode("utf-8"),
-        file_name=file_name,
+        "Download CSV",
+        lambda: export_df.write_csv().encode("utf-8"),
+        file_name=f"{file_stem}.csv",
         mime="text/csv",
-        key=f"dl-{key}",
+        on_click="ignore",
+        icon=":material/download:",
+        width="stretch",
+    )
+    st.download_button(
+        "Download Excel",
+        lambda: to_excel(export_df),
+        file_name=f"{file_stem}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        on_click="ignore",
+        icon=":material/table_view:",
+        width="stretch",
+    )
+    st.caption("Link to this view, with the current filters, columns and sort")
+    share_query = urlencode(
+        [(k, v) for k in st.query_params for v in st.query_params.get_all(k)]
+    )
+    base_url = st.context.url or ""
+    st.code(
+        f"{base_url}?{share_query}" if share_query else base_url,
+        language=None,
+        wrap_lines=True,
     )
 
+if "District type" in extra_cols:
+    shown = shown.with_columns(pl.concat_list("District type"))
 
-def bar_chart(df: pl.DataFrame, field: str, title: str, is_pct: bool):
-    data = df.select("NAME", "STATE", "TYPE", field).with_columns(
-        (pl.col("NAME") + ", " + pl.col("STATE")).alias("LABEL")
-    )
-    axis_fmt = ".0%" if is_pct else ",.0f"
-    chart = (
-        alt.Chart(data.to_pandas())
-        .mark_bar()
-        .encode(
-            x=alt.X(f"{field}:Q", title=title, axis=alt.Axis(format=axis_fmt)),
-            y=alt.Y("LABEL:N", sort=None, title=None),
-            color=alt.Color(
-                "TYPE:N",
-                title="District type",
-                scale=alt.Scale(domain=list(TYPE_LABELS.values()), range=TYPE_COLORS),
-            ),
-            tooltip=[
-                alt.Tooltip("NAME:N", title="District"),
-                alt.Tooltip("STATE:N", title="State"),
-                alt.Tooltip("TYPE:N", title="Type"),
-                alt.Tooltip(
-                    f"{field}:Q", title=title, format=".1%" if is_pct else ",.0f"
-                ),
-            ],
-        )
-        .properties(height=max(240, 22 * data.height))
-    )
-    st.altair_chart(chart, width="stretch")
-
-
-# ---------------------------------------------------------------- sidebar
-
-df_all = load_districts()
-
-with st.sidebar:
-    st.header("Filters")
-    states = st.multiselect(
-        "State", sorted(df_all["STATE"].drop_nulls().unique()), placeholder="All states"
-    )
-    types = st.multiselect(
-        "District type", list(TYPE_LABELS.values()), default=list(TYPE_LABELS.values())
-    )
-    separate = st.toggle(
-        "Rank regular districts and charters separately",
-        value=True,
-        help="When on, each ranked view has a Regular / Charter switch.",
-    )
-    min_ranked = st.number_input(
-        "Min current enrollment (ranked views)", min_value=0, value=5000, step=500
-    )
-    min_summary = st.number_input(
-        "Min current enrollment (summary totals)", min_value=0, value=500, step=100
-    )
-    top_n = st.number_input("Top N", min_value=5, max_value=200, value=20, step=5)
-    horizon = st.segmented_control(
-        "Comparison horizon (bar charts)",
-        options=[1, 5, 10],
-        default=10,
-        required=True,
-        format_func=lambda h: f"{h} yr",
-    )
+with st.container(horizontal=True, vertical_alignment="center"):
     st.caption(
-        f"FY26 = {YEAR_LABELS['NOW']} school year; compared with "
-        f"{YEAR_LABELS['1Y']}, {YEAR_LABELS['5Y']} and {YEAR_LABELS['10Y']}. "
-        "Source: NCES Common Core of Data."
+        "Totals are for districts in filter only. "
+        "Hover over :material/help: on a total for changes and averages.",
+        help="Changes compare only districts that reported in both years. "
+        "Students per teacher is total students divided by total teacher FTEs.",
     )
-
-df = df_all
-if states:
-    df = df.filter(pl.col("STATE").is_in(states))
-df = df.filter(pl.col("TYPE").is_in(types))
-
-
-def group_picker(key: str) -> pl.DataFrame:
-    """Apply the Regular/Charter split for a ranked view when separation is on."""
-    if not separate:
-        return df
-    group = st.segmented_control(
-        "District group",
-        ["Regular districts", "Independent charters"],
-        default="Regular districts",
-        required=True,
-        key=f"grp-{key}",
+    st.space("stretch")
+    st.button(
+        "Clear all settings",
+        on_click=restore_defaults,
+        key="restore_defaults",
+        icon=":material/restart_alt:",
+        type="tertiary",
+        help="Reset every setting to its default and clear the link.",
     )
-    wanted = REGULAR_TYPES if group == "Regular districts" else [CHARTER_TYPE]
-    return df.filter(pl.col("TYPE").is_in(wanted))
+# A tile for the district count and every topic, selected topics first
+tiles = total_tiles(
+    df, list(dict.fromkeys(["Enrollment", *topics, *MEASURES])), horizons
+)
+with st.container(horizontal=True, wrap=False, gap="small"):
+    for tile, details in tiles:
+        with st.container(border=True, width="content"):
+            st.markdown(tile, help=details)
 
-
-ID_COLS = ["NAME", "CITY", "STATE", "TYPE"]
-ENR_COLS = (
-    ID_COLS
-    + ["ENR_NOW", "ENR_1Y", "ENR_5Y", "ENR_10Y"]
-    + [f"ENR_{kind}_{h}Y" for h in HORIZONS for kind in ("CHG", "PCT")]
+st.dataframe(
+    shown,
+    column_config={
+        "Name": st.column_config.TextColumn("District", pinned=True),
+        "District type": st.column_config.MultiselectColumn(
+            "District type", options=TYPE_LABELS, color="auto", help=TYPE_HELP
+        ),
+        **{
+            c: st.column_config.NumberColumn(format=number_format(c))
+            for c in metric_cols
+        },
+    },
+    hide_index=True,
+    placeholder="—",
+    # Column selection disables header sorting, so the sort controls above stay in charge
+    on_select=lambda: None,
+    selection_mode="single-column",
+    key="table",
+    alt=f"School districts sorted by {sort_by}",
 )
 
-# ---------------------------------------------------------------- page
-
-st.title("U.S. Public School District Enrollment & Staffing")
-st.caption(
-    "FY26 (2025-26) compared with 1, 5 and 10 years earlier. All changes are computed "
-    "in the dashboard from each year's reported values; % change uses the comparison "
-    "year as its base."
-)
-
-tabs = st.tabs(
-    [
-        "Summary",
-        "Enrollment decliners",
-        "Enrollment gainers",
-        "Teacher declines",
-        "Enrollment up, teachers down",
-    ]
-)
-
-# ---- View 1: summary callouts
-with tabs[0]:
-    summary = df.filter(pl.col("ENR_NOW") >= min_summary)
-    sections = [
-        ("Regular Districts", REGULAR_TYPES, True),
-        ("Independent Charters", [CHARTER_TYPE], False),
-    ]
-    for title, sect_types, staff_in_millions in sections:
-        part = summary.filter(pl.col("TYPE").is_in(sect_types))
-        st.subheader(title)
-        st.caption(
-            f"{part.height:,} districts with at least {min_summary:,} students in FY26. "
-            "Earlier-year totals sum the same districts; districts not reporting in a year "
-            "are omitted from that year's total."
-        )
-        if part.height == 0:
-            st.info("No districts match the current filters.")
-            continue
-        cards = [
-            ("Total students", "ENR", fmt_millions),
-            (
-                "Total teachers (FTE)",
-                "TCH",
-                fmt_millions if staff_in_millions else fmt_count,
-            ),
-            (
-                "Total staff (FTE)",
-                "FTE",
-                fmt_millions if staff_in_millions else fmt_count,
-            ),
-        ]
-        for col, (label, key, fmt) in zip(st.columns(3), cards):
-            totals = {s: part[f"{key}_{s}"].sum() for s in ("NOW", "1Y", "5Y", "10Y")}
-            with col, st.container(border=True):
-                st.metric(
-                    label,
-                    fmt(totals["NOW"]),
-                    chart_data=[
-                        totals["10Y"],
-                        totals["5Y"],
-                        totals["1Y"],
-                        totals["NOW"],
-                    ],
-                    chart_type="line",
-                    help="Sparkline: 2015-16, 2020-21, 2024-25, 2025-26",
-                )
-                for h in HORIZONS:
-                    st.markdown(
-                        delta_line(
-                            f"{YEAR_LABELS[f'{h}Y']} ({h}y)",
-                            totals["NOW"],
-                            totals[f"{h}Y"],
-                            fmt,
-                        )
-                    )
-    st.caption(
-        f"Ranking rule: none (totals). Minimum current enrollment: {min_summary:,}. "
-        "Students shown in millions; charter staff shown as raw FTE counts."
-    )
-
-
-def ranked_pair(view: str, base: pl.DataFrame, direction: str, abs_min: int):
-    """Abs and % enrollment change tables (10y) plus a bar chart of the selected measure."""
-    sign = -1 if direction == "decline" else 1
-    moved = base.filter((pl.col("ENR_CHG_10Y") * sign) > 0)
-
-    abs_rank = moved.filter(pl.col("ENR_NOW") >= abs_min).sort(
-        "ENR_CHG_10Y", descending=sign > 0, nulls_last=True
-    )
-    pct_rank = moved.filter(
-        pl.col("ENR_NOW") >= min_ranked, pl.col("ENR_PCT_10Y").is_not_null()
-    ).sort("ENR_PCT_10Y", descending=sign > 0)
-    word = "declines" if sign < 0 else "increases"
-    abs_min_txt = (
-        f"minimum {abs_min:,} current students" if abs_min else "no enrollment minimum"
-    )
-
-    left, right = st.columns(2)
-    with left:
-        st.markdown(f"**Largest absolute student {word}, 10 years**")
-        show_table(abs_rank, ENR_COLS, f"{view}-abs", top_n, f"{view}_abs_10y.csv")
-    with right:
-        st.markdown(f"**Largest % student {word}, 10 years**")
-        show_table(pct_rank, ENR_COLS, f"{view}-pct", top_n, f"{view}_pct_10y.csv")
-
-    measure = st.radio(
-        "Bar chart measure",
-        ["Absolute change", "% change"],
-        horizontal=True,
-        key=f"m-{view}",
-    )
-    is_pct = measure == "% change"
-    field = f"ENR_{'PCT' if is_pct else 'CHG'}_{horizon}Y"
-    pool = base.filter((pl.col(field) * sign) > 0)
-    pool = pool.filter(pl.col("ENR_NOW") >= (min_ranked if is_pct else abs_min))
-    bars = pool.sort(field, descending=sign > 0).head(top_n)
-    st.markdown(f"**Top {top_n} by {measure.lower()} in enrollment, {horizon} years**")
-    bar_chart(
-        bars,
-        field,
-        f"Enrollment {measure.lower()} vs {YEAR_LABELS[f'{horizon}Y']}",
-        is_pct,
-    )
-
-    st.caption(
-        f"Ranking rule: tables rank by 10-year enrollment change ({YEAR_LABELS['10Y']} to "
-        f"{YEAR_LABELS['NOW']}), absolute table with {abs_min_txt}, % table with minimum "
-        f"{min_ranked:,} current students. The bar chart ranks by the selected measure over the "
-        f"sidebar horizon ({horizon} years) with the same minimums. Districts without a value "
-        "in the comparison year are excluded."
-    )
-
-
-# ---- View 2: decliners
-with tabs[1]:
-    ranked_pair("decliners", group_picker("decliners"), "decline", abs_min=min_ranked)
-
-# ---- View 3: gainers
-with tabs[2]:
-    st.caption(
-        "Charter districts are flagged in orange; they appear often among the fastest growers."
-    )
-    ranked_pair("gainers", group_picker("gainers"), "gain", abs_min=0)
-
-# ---- View 4: teacher staffing declines
-with tabs[3]:
-    base = group_picker("teachers")
-    tch_cols = ID_COLS + [
-        "ENR_NOW",
-        "TCH_NOW",
-        "TCH_1Y",
-        "TCH_5Y",
-        "TCH_10Y",
-        "TCH_CHG_1Y",
-        "TCH_PCT_1Y",
-        "TCH_CHG_5Y",
-        "TCH_PCT_5Y",
-    ]
-    fell = base.filter(pl.col("TCH_CHG_5Y") < 0)
-    abs_rank = fell.sort("TCH_CHG_5Y")
-    pct_rank = fell.filter(pl.col("ENR_NOW") >= min_ranked).sort("TCH_PCT_5Y")
-    left, right = st.columns(2)
-    with left:
-        st.markdown("**Largest absolute teacher FTE decreases, 5 years**")
-        show_table(abs_rank, tch_cols, "tch-abs", top_n, "teacher_abs_5y.csv")
-    with right:
-        st.markdown("**Largest % teacher FTE decreases, 5 years**")
-        show_table(pct_rank, tch_cols, "tch-pct", top_n, "teacher_pct_5y.csv")
-    st.caption(
-        f"Ranking rule: 5-year change in teacher FTEs ({YEAR_LABELS['5Y']} to {YEAR_LABELS['NOW']}). "
-        f"Absolute table has no enrollment minimum; % table requires at least {min_ranked:,} "
-        "current students. This view uses a fixed 5-year horizon."
-    )
-
-# ---- View 5: enrollment up, teachers down
-with tabs[4]:
-    base = group_picker("updown")
-    eligible = base.filter(
-        pl.col("ENR_NOW") >= min_ranked,
-        pl.col("ENR_PCT_5Y").is_not_null(),
-        pl.col("TCH_PCT_5Y").is_not_null(),
-    )
-    hits = eligible.filter(pl.col("ENR_CHG_5Y") > 0, pl.col("TCH_CHG_5Y") < 0).sort(
-        "TCH_CHG_5Y"
-    )
+with st.container(horizontal=True):
+    st.space("stretch")
     st.markdown(
-        f"**{hits.height:,} districts grew enrollment while losing teachers over 5 years**"
-    )
-    left, right = st.columns([3, 2])
-    with left:
-        cols = ID_COLS + [
-            "ENR_NOW",
-            "ENR_CHG_5Y",
-            "ENR_PCT_5Y",
-            "TCH_NOW",
-            "TCH_5Y",
-            "TCH_CHG_5Y",
-        ]
-        show_table(hits, cols, "updown", top_n, "enrollment_up_teachers_down_5y.csv")
-    with right:
-        pts = eligible.select(
-            "NAME", "STATE", "TYPE", "ENR_PCT_5Y", "TCH_PCT_5Y", "ENR_NOW"
-        ).to_pandas()
-        if len(pts):
-            # Clip axes to the 1st-99th percentile so a few outliers don't flatten the cloud.
-            x_lo, x_hi = eligible["ENR_PCT_5Y"].quantile(0.01), eligible[
-                "ENR_PCT_5Y"
-            ].quantile(0.99)
-            y_lo, y_hi = eligible["TCH_PCT_5Y"].quantile(0.01), eligible[
-                "TCH_PCT_5Y"
-            ].quantile(0.99)
-            x_dom = [min(x_lo, -0.05), max(x_hi, 0.05)]
-            y_dom = [min(y_lo, -0.05), max(y_hi, 0.05)]
-            quadrant = (
-                alt.Chart(
-                    pl.DataFrame(
-                        {"x": [0.0], "x2": [x_dom[1]], "y": [y_dom[0]], "y2": [0.0]}
-                    ).to_pandas()
-                )
-                .mark_rect(color="#e45756", opacity=0.08)
-                .encode(x="x:Q", x2="x2", y="y:Q", y2="y2")
-            )
-            points = (
-                alt.Chart(pts)
-                .mark_circle(size=28, opacity=0.6)
-                .encode(
-                    x=alt.X(
-                        "ENR_PCT_5Y:Q",
-                        title="Enrollment % change, 5y",
-                        scale=alt.Scale(domain=x_dom, clamp=True),
-                        axis=alt.Axis(format=".0%"),
-                    ),
-                    y=alt.Y(
-                        "TCH_PCT_5Y:Q",
-                        title="Teacher FTE % change, 5y",
-                        scale=alt.Scale(domain=y_dom, clamp=True),
-                        axis=alt.Axis(format=".0%"),
-                    ),
-                    color=alt.Color(
-                        "TYPE:N",
-                        title="District type",
-                        scale=alt.Scale(
-                            domain=list(TYPE_LABELS.values()), range=TYPE_COLORS
-                        ),
-                    ),
-                    tooltip=[
-                        alt.Tooltip("NAME:N", title="District"),
-                        alt.Tooltip("STATE:N", title="State"),
-                        alt.Tooltip("ENR_NOW:Q", title="Enrollment", format=","),
-                        alt.Tooltip(
-                            "ENR_PCT_5Y:Q", title="Enrollment % chg", format=".1%"
-                        ),
-                        alt.Tooltip(
-                            "TCH_PCT_5Y:Q", title="Teacher % chg", format=".1%"
-                        ),
-                    ],
-                )
-            )
-            rules = alt.Chart(pl.DataFrame({"z": [0.0]}).to_pandas())
-            chart = (
-                quadrant
-                + points
-                + rules.mark_rule(color="gray").encode(x="z:Q")
-                + rules.mark_rule(color="gray").encode(y="z:Q")
-            )
-            st.altair_chart(chart.properties(height=460), width="stretch")
-            st.caption(
-                "Shaded quadrant: enrollment up, teachers down. Axes clipped to the 1st-99th percentile."
-            )
-    st.caption(
-        f"Ranking rule: districts with enrollment growth and a teacher FTE decline from "
-        f"{YEAR_LABELS['5Y']} to {YEAR_LABELS['NOW']}, sorted by largest teacher FTE loss. "
-        f"Minimum {min_ranked:,} current students. Fixed 5-year horizon."
+        "**SOURCE:** [National Center for Education Statistics, Common Core of Data](https://nces.ed.gov/ccd/); "
+        "county and metro area assigned from each district's ZIP code.",
+        text_alignment="right",
     )
