@@ -7,9 +7,10 @@ import streamlit as st
 from data import load_school_districts_df, most_recent_year
 
 st.set_page_config(
-    page_title="School districts",
+    page_title="School districts dash",
     layout="wide",
     initial_sidebar_state="collapsed",
+    page_icon="🏫",
 )
 
 ID_COLS = ["Name", "City", "State"]
