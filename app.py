@@ -25,7 +25,7 @@ MEASURES = [
     "Operational non-charter schools",
 ]
 HORIZONS = ["1y", "5y", "10y"]
-EXTRA_COLS = ["District type", "Markets", "County", "Metro area"]
+EXTRA_COLS = ["LEA ID", "District type", "Markets", "County", "Metro area"]
 # Calculations shown for each comparison year: label -> (widget key, column suffix)
 CALCULATIONS = {
     "Past value": ("calc_past", " ago"),
@@ -337,7 +337,7 @@ DEFAULTS = {
     "district_types": REGULAR_TYPES + CHARTER_TYPES,
     "districts": [],
     "min_enrollment": 1_000,
-    **{f"show_{c}": False for c in EXTRA_COLS},
+    **{f"show_{c}": c == "District type" for c in EXTRA_COLS},
     **{key: True for key, _ in CALCULATIONS.values()},
 }
 
@@ -432,7 +432,11 @@ column_summary = [
         if not shown_horizons or len(shown_calcs) == len(CALCULATIONS)
         else ", ".join(c.lower() for c in shown_calcs) or "no calculations"
     ),
-    *[c.lower() for c in EXTRA_COLS if current(f"show_{c}")],
+    *[
+        c if c.isupper() or c.startswith("LEA") else c.lower()
+        for c in EXTRA_COLS
+        if current(f"show_{c}")
+    ],
 ]
 sort_summary = (
     f"{current('sort_measure')}, "
