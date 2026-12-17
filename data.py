@@ -185,7 +185,12 @@ def load_school_districts_df():
     )
     basic_cte = (
         basic_cte.join(district_markets_df(basic_cte), on="lea_id", how="left")
-        .drop("county_fips")
+        .join(
+            STATES_TABLE.select("postal_code", F.col("name").alias('"State name"')),
+            on=F.col("STATE") == F.col("postal_code"),
+            how="left",
+        )
+        .drop("county_fips", "postal_code")
         .rename({**basic_col, "MARKETS": '"Markets"'})
     )
 
@@ -214,4 +219,8 @@ def load_school_districts_df():
         .rename("LEA_ID", '"LEA ID"')
     )
 
-    return df.to_polars().with_columns(pl.col("Markets").str.split("|"))
+    return df.to_polars().with_columns(
+        pl.col("Markets").str.split("|"),
+        # A few Pacific island districts have no state name; fall back to the code
+        pl.col("State name").fill_null(pl.col("State")),
+    )

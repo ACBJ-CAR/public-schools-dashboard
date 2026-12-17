@@ -26,6 +26,15 @@ MEASURES = [
     "Operational non-charter schools",
 ]
 HORIZONS = ["1y", "5y", "10y"]
+# States offered in the State filter: the 50 states, DC and Puerto Rico. Districts in
+# other territories and military school systems stay in the table but can't be picked.
+STATE_FILTER_CODES = [
+    "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "DC", "FL", "GA", "HI", "ID",
+    "IL", "IN", "IA", "KS", "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS", "MO",
+    "MT", "NE", "NV", "NH", "NJ", "NM", "NY", "NC", "ND", "OH", "OK", "OR", "PA",
+    "PR", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY",
+]  # fmt: skip
+
 EXTRA_COLS = ["LEA ID", "District type", "Markets", "County", "Metro area"]
 # Calculations shown for each comparison year: label -> (widget key, column suffix)
 CALCULATIONS = {
@@ -41,7 +50,7 @@ DISTRICT_TYPES = {
         "A standard local school district.",
     ),
     "Regular public school district that is a component of a supervisory union": (
-        "Regular (union member)",
+        "Regular (part of supervisory union)",
         "A regular district that shares administration with others through a supervisory union.",
     ),
     "Supervisory union": (
@@ -77,7 +86,7 @@ TYPE_LABELS = [label for label, _ in DISTRICT_TYPES.values()]
 TYPE_HELP = "\n".join(
     f"- **{label}:** {desc}" for label, desc in DISTRICT_TYPES.values()
 )
-REGULAR_TYPES = ["Regular", "Regular (union member)"]
+REGULAR_TYPES = ["Regular", "Regular (part of supervisory union)"]
 
 CHARTER_TYPES = ["Charter"]
 
@@ -106,7 +115,14 @@ def view(topics, horizons, sort, rules, rule_horizon):
 # Predefined views, adapted from the ranked tables in the original dashboard.
 # Each view's row filter is shown and editable in the Conditions card.
 VIEWS = {
-    "Custom": None,
+    # The default view; DEFAULTS below matches it, so Restore to defaults returns here
+    "Largest districts": view(
+        ["Enrollment"],
+        ["10y"],
+        ("Enrollment", "Current", "10y", "Descending"),
+        [("Enrollment", "Any")],
+        "10y",
+    ),
     "Enrollment decliners": view(
         ["Enrollment"],
         ["10y"],
@@ -123,17 +139,17 @@ VIEWS = {
     ),
     "Teacher declines": view(
         ["Enrollment", "Teacher FTEs"],
-        ["5y"],
-        ("Teacher FTEs", "Change", "5y", "Ascending"),
+        ["10y"],
+        ("Teacher FTEs", "Change", "10y", "Ascending"),
         [("Teacher FTEs", "Down")],
-        "5y",
+        "10y",
     ),
     "Enrollment up, teachers down": view(
         ["Enrollment", "Teacher FTEs"],
-        ["5y"],
-        ("Teacher FTEs", "Change", "5y", "Ascending"),
+        ["10y"],
+        ("Teacher FTEs", "Change", "10y", "Ascending"),
         [("Enrollment", "Up"), ("Teacher FTEs", "Down")],
-        "5y",
+        "10y",
     ),
     "School decliners": view(
         ["Operational schools", "Enrollment"],
@@ -154,37 +170,46 @@ VIEWS = {
 
 # Shown under each option in the View expander
 VIEW_DESCRIPTIONS = {
-    "Custom": "Set your own conditions, columns and sort.",
+    "Largest districts": "Districts ranked by current enrollment, largest first.",
     "Enrollment decliners": "Districts that lost students over 10 years, biggest losses first.",
     "Enrollment gainers": "Districts that added students over 10 years, biggest gains first.",
-    "Teacher declines": "Districts that lost teachers (FTEs) over 5 years, biggest losses first.",
-    "Enrollment up, teachers down": "Districts that added students but lost teachers over 5 years, biggest teacher losses first.",
+    "Teacher declines": "Districts that lost teachers (FTEs) over 10 years, biggest losses first.",
+    "Enrollment up, teachers down": "Districts that added students but lost teachers over 10 years, biggest teacher losses first.",
     "School decliners": "Districts with fewer operational schools than 10 years ago, biggest drops first.",
     "School gainers": "Districts with more operational schools than 10 years ago, biggest increases first.",
 }
 
 
-def apply_view():
-    selected = VIEWS[st.session_state.view]
+def view_settings(name: str | None) -> dict:
+    """The settings a predefined view applies; empty when no view is selected."""
+    selected = VIEWS.get(name)
     if selected is None:
-        return
-    st.session_state.topics = selected["topics"]
-    for h in HORIZONS:
-        st.session_state[f"h_{h}"] = h in selected["horizons"]
-    (
-        st.session_state.sort_measure,
-        st.session_state.sort_value,
-        st.session_state.sort_horizon,
-        st.session_state.order,
-    ) = selected["sort"]
-    st.session_state.rule_horizon = selected["rule_horizon"]
+        return {}
+    settings = {
+        "topics": selected["topics"],
+        **{f"h_{h}": h in selected["horizons"] for h in HORIZONS},
+        "rule_horizon": selected["rule_horizon"],
+    }
+    measure, value, horizon, settings["order"] = selected["sort"]
+    settings["sort_by"] = (
+        f"{measure}, {most_recent_year}"
+        if value == "Current"
+        else f"{measure}, {horizon}{SORT_VALUES[value]}"
+    )
     for i, (measure, direction) in enumerate(selected["rules"]):
-        st.session_state[f"rule_{i}_measure"] = measure
-        st.session_state[f"rule_{i}_direction"] = direction
+        settings[f"rule_{i}_measure"] = measure
+        settings[f"rule_{i}_direction"] = direction
+    return settings
+
+
+def apply_view():
+    for key, value in view_settings(st.session_state.view).items():
+        st.session_state[key] = value
 
 
 def to_custom():
-    st.session_state.view = "Custom"
+    # A hand-changed setting no longer matches any predefined view
+    st.session_state.view = None
 
 
 def number_format(col: str) -> str:
@@ -239,7 +264,7 @@ def total_tiles(
 ) -> list[tuple[str, str | None]]:
     """One tile per topic: the current total, a badge for the longest horizon
     checked, and a tooltip with the change over 1, 5 and 10 years."""
-    tiles: list[tuple[str, str | None]] = [(f"**{frame.height:,}** districts", None)]
+    tiles: list[tuple[str, str | None]] = []
     for m in measures:
         now_col = f"{m}, {most_recent_year}"
         points = m == "Pupil teacher ratio"
@@ -319,18 +344,17 @@ def options(frame: pl.DataFrame, col: str) -> list[str]:
 
 
 DEFAULTS = {
-    "view": "Custom",
+    "view": "Largest districts",
     "topics": ["Enrollment"],
     "h_1y": False,
-    "h_5y": True,
-    "h_10y": False,
-    "sort_measure": "Enrollment",
-    "sort_value": "Change",
-    "sort_horizon": "5y",
+    "h_5y": False,
+    "h_10y": True,
+    "sort_by": ENR_NOW,
     "order": "Descending",
-    "rule_horizon": "5y",
+    "rule_horizon": "10y",
     **{f"rule_{i}_measure": m for i, m in enumerate(["Enrollment", "Teacher FTEs"])},
     **{f"rule_{i}_direction": "Any" for i in range(RULE_SLOTS)},
+    "search": "",
     "markets": [],
     "states": [],
     "metros": [],
@@ -391,10 +415,6 @@ with (
         # width="content",
     )
 
-    st.markdown(
-        "**Quick start**: Select a predefined view or create your own view by clicking on the options below."
-    )
-
 
 def summarize(items: list[str], noun: str, limit: int = 2) -> str:
     if len(items) <= limit:
@@ -407,47 +427,16 @@ def horizon_label(h: str) -> str:
     return f"{n} year" if n == "1" else f"{n} years"
 
 
-# Expander labels summarize the current settings, read from Session State
-# because the labels are drawn before the widgets inside them
-rule_summary = [
-    f"{current(f'rule_{i}_measure')} {current(f'rule_{i}_direction').lower()}"
-    for i in range(RULE_SLOTS)
-    if current(f"rule_{i}_direction") != "Any"
-]
-filter_summary = [
-    summarize(current("markets"), "markets", 1),
-    summarize(current("states"), "states"),
-    summarize(current("metros"), "metro areas", 1),
-    summarize(current("counties"), "counties", 1),
-    summarize(current("district_types"), "district types"),
-    summarize(current("districts"), "districts", 1),
-    f"{current('min_enrollment'):,}+ students" if current("min_enrollment") else "",
-]
-shown_horizons = [h for h in HORIZONS if current(f"h_{h}")]
-shown_calcs = [label for label, (key, _) in CALCULATIONS.items() if current(key)]
-column_summary = [
-    summarize(current("topics"), "topics") or "Enrollment",
-    "vs " + ", ".join(shown_horizons) if shown_horizons else "current year only",
-    (
-        ""
-        if not shown_horizons or len(shown_calcs) == len(CALCULATIONS)
-        else ", ".join(c.lower() for c in shown_calcs) or "no calculations"
-    ),
-    *[
-        c if c.isupper() or c.startswith("LEA") else c.lower()
-        for c in EXTRA_COLS
-        if current(f"show_{c}")
-    ],
-]
-sort_summary = (
-    f"{current('sort_measure')}, "
-    + (
-        "current"
-        if current("sort_value") == "Current"
-        else f"{current('sort_horizon')} {current('sort_value').lower()}"
-    )
-    + (" ↓" if current("order") == "Descending" else " ↑")
+# A view stays selected only while every setting it controls still matches it; a link
+# with hand-changed settings would otherwise reopen with the default view selected
+shown_view = current("view") if current("view") in VIEWS else DEFAULTS["view"]
+matching_view = (
+    shown_view
+    if all(current(k) == v for k, v in view_settings(shown_view).items())
+    else None
 )
+if current("view") != matching_view:
+    st.session_state.view = matching_view
 
 
 def restore_defaults():
@@ -456,240 +445,404 @@ def restore_defaults():
         st.session_state[key] = value
 
 
-# Two columns of expanders, each stacking independently
-left, right = st.columns(2)
+def section(title: str, icon: str, how: str):
+    """A bordered block inside the custom view expander: an action-word title and how to use it."""
+    box = st.container(border=True)
+    box.markdown(f":material/{icon}: **{title}**")
+    box.caption(how)
+    return box
 
-with left.expander(
-    f"**View:** {current('view')}",
-    key="exp_view",
-    icon=":material/bookmark:",
-):
-    view_name = bound(
-        st.radio,
-        "Predefined view",
-        list(VIEWS),
-        captions=[VIEW_DESCRIPTIONS[v] for v in VIEWS],
-        key="view",
-        on_change=apply_view,
-        label_visibility="collapsed",
-    )
 
-with left.expander(
-    (
-        f"**Conditions:** {' and '.join(rule_summary)} over {horizon_label(current('rule_horizon'))}"
-        if rule_summary
-        else "**Conditions:** none"
-    ),
-    key="exp_conditions",
-    icon=":material/rule:",
+# Capped at 1400px and centered
+with (
+    st.container(horizontal=True, horizontal_alignment="center"),
+    st.container(width=1400),
 ):
-    rule_horizon = bound(
-        st.radio,
-        "Change over",
-        HORIZONS,
-        horizontal=True,
-        key="rule_horizon",
-        on_change=to_custom,
-    )
-    rules = []
-    for i in range(RULE_SLOTS):
-        with st.container(horizontal=True, vertical_alignment="bottom"):
-            measure = bound(
-                st.selectbox,
-                f"Metric {i + 1}",
-                MEASURES,
-                key=f"rule_{i}_measure",
-                on_change=to_custom,
-            )
-            rule_direction = bound(
-                st.radio,
-                f"Direction {i + 1}",
-                DIRECTIONS,
-                horizontal=True,
-                key=f"rule_{i}_direction",
-                on_change=to_custom,
-                label_visibility="collapsed",
-            )
-        if rule_direction != "Any":
-            rules.append((measure, rule_direction))
-
-with left.expander(
-    "**Filters:** " + (" · ".join(f for f in filter_summary if f) or "none"),
-    key="exp_filters",
-    icon=":material/filter_alt:",
-):
-    selected_markets = bound(
-        st.multiselect,
-        "Market",
-        sorted(df["Markets"].explode().drop_nulls().unique().to_list()),
-        key="markets",
-        help="Districts in the market's default coverage area, matched by county "
-        "(or state, for regional markets). A district can be in more than one market.",
-    )
-    if selected_markets:
-        df = df.filter(
-            pl.col("Markets").list.set_intersection(selected_markets).list.len() > 0
+    # ---- Start here: most people only need these two steps
+    view_col, location_col = st.columns(2)
+    with view_col.container(border=True, height="stretch"):
+        st.markdown(":material/bookmark: **Pick a view**")
+        view_name = bound(
+            st.radio,
+            "Start from a predefined view",
+            list(VIEWS),
+            captions=[VIEW_DESCRIPTIONS[v] for v in VIEWS],
+            key="view",
+            on_change=apply_view,
+            label_visibility="collapsed",
         )
 
-    selected_states = bound(st.multiselect, "State", options(df, "State"), key="states")
-    if selected_states:
-        df = df.filter(pl.col("State").is_in(selected_states))
-
-    selected_metros = bound(
-        st.multiselect,
-        "Metro area",
-        options(df, "Metro area"),
-        key="metros",
-    )
-    if selected_metros:
-        df = df.filter(pl.col("Metro area").is_in(selected_metros))
-
-    selected_counties = bound(
-        st.multiselect,
-        "County",
-        options(df, "County"),
-        key="counties",
-    )
-    if selected_counties:
-        df = df.filter(pl.col("County").is_in(selected_counties))
-
-    selected_types = bound(
-        st.multiselect,
-        "District type",
-        TYPE_LABELS,
-        key="district_types",
-        help=TYPE_HELP,
-    )
-    if selected_types:
-        df = df.filter(pl.col("District type").is_in(selected_types))
-
-    selected_districts = bound(
-        st.multiselect,
-        "District",
-        options(df, "Name"),
-        key="districts",
-    )
-    if selected_districts:
-        df = df.filter(pl.col("Name").is_in(selected_districts))
-
-    min_enrollment = bound(
-        st.number_input,
-        f"Minimum enrollment, {most_recent_year}",
-        min_value=0,
-        step=500,
-        key="min_enrollment",
-    )
-    df = df.filter(pl.col(ENR_NOW) >= min_enrollment)
-
-with right.expander(
-    "**Columns:** " + " · ".join(c for c in column_summary if c),
-    key="exp_columns",
-    icon=":material/view_column:",
-):
-    topics = bound(
-        st.multiselect,
-        "Topics",
-        MEASURES,
-        key="topics",
-        on_change=to_custom,
-    )
-    st.markdown("Compare with")
-    with st.container(horizontal=True):
-        horizons = [
-            h
-            for h in HORIZONS
-            if bound(
-                st.checkbox,
-                f"{horizon_label(h)} ago",
-                key=f"h_{h}",
-                on_change=to_custom,
+    with location_col.container(border=True, height="stretch"):
+        st.markdown(":material/location_on: **Narrow by location**")
+        selected_markets = bound(
+            st.multiselect,
+            "Business Journal market",
+            sorted(df["Markets"].explode().drop_nulls().unique().to_list()),
+            key="markets",
+            placeholder="Any market",
+            help="Districts in the market's default coverage area, matched by county "
+            "(or state, for regional markets). A district can be in more than one market.",
+        )
+        if selected_markets:
+            df = df.filter(
+                pl.col("Markets").list.set_intersection(selected_markets).list.len() > 0
             )
-        ]
-    st.markdown("Calculations")
-    with st.container(horizontal=True):
-        suffixes = [
-            suffix
-            for label, (key, suffix) in CALCULATIONS.items()
-            if bound(
-                st.checkbox,
-                label,
-                key=key,
-                disabled=not horizons,
-                help=(
-                    "Shown for each comparison year checked above."
-                    if label == "Past value"
-                    else None
+
+        selected_states = bound(
+            st.multiselect,
+            "State",
+            options(df.filter(pl.col("State").is_in(STATE_FILTER_CODES)), "State name"),
+            key="states",
+            placeholder="Any state",
+        )
+        if selected_states:
+            df = df.filter(pl.col("State name").is_in(selected_states))
+
+        selected_metros = bound(
+            st.multiselect,
+            "Metro area (CBSA)",
+            options(df, "Metro area"),
+            key="metros",
+            placeholder="Any metro area",
+        )
+        if selected_metros:
+            df = df.filter(pl.col("Metro area").is_in(selected_metros))
+
+        selected_counties = bound(
+            st.multiselect,
+            "County",
+            options(df, "County"),
+            key="counties",
+            placeholder="Any county",
+        )
+        if selected_counties:
+            df = df.filter(pl.col("County").is_in(selected_counties))
+
+    # ---- Make a custom view: advanced settings, closed by default
+    with st.expander(
+        "**Make a custom view**"
+        + (
+            f" · starting from the {current('view')} view"
+            if current("view") in VIEWS
+            else " · your own settings (no view selected)"
+        ),
+        key="exp_customize",
+        icon=":material/tune:",
+    ):
+        # Link and reset sit at the top, ahead of the sections. The link popover is
+        # filled in at the end of the script, once every setting has reached the URL.
+        with st.container(horizontal=True):
+            custom_link_slot = st.popover(
+                "Link to this custom view", icon=":material/link:", type="tertiary"
+            )
+            st.space("stretch")
+            st.button(
+                "Restore to defaults",
+                on_click=restore_defaults,
+                key="restore_defaults",
+                icon=":material/restart_alt:",
+                type="tertiary",
+                help="Reset every setting, including location and search, and clear the link.",
+            )
+        left, right = st.columns(2)
+
+        with left:
+            with section(
+                "Filter districts",
+                "filter_alt",
+                "Pick district types, specific districts or a minimum size.",
+            ):
+                selected_types = bound(
+                    st.multiselect,
+                    "Types of districts to include",
+                    TYPE_LABELS,
+                    key="district_types",
+                    placeholder="All district types",
+                    help=TYPE_HELP,
+                )
+                if selected_types:
+                    df = df.filter(pl.col("District type").is_in(selected_types))
+
+                selected_districts = bound(
+                    st.multiselect,
+                    "Only these districts",
+                    options(df, "Name"),
+                    key="districts",
+                    placeholder="All districts",
+                )
+                if selected_districts:
+                    df = df.filter(pl.col("Name").is_in(selected_districts))
+
+                min_enrollment = bound(
+                    st.number_input,
+                    f"At least this many students in {most_recent_year}",
+                    min_value=0,
+                    step=500,
+                    key="min_enrollment",
+                )
+                df = df.filter(pl.col(ENR_NOW) >= min_enrollment)
+
+            with (
+                left,
+                section(
+                    "Show only districts that changed",
+                    "rule",
+                    "Set a metric to Up or Down to keep only districts that moved that way, "
+                    "for example enrollment up and teachers down.",
                 ),
-            )
-        ]
-    st.markdown("Also show")
-    with st.container(horizontal=True):
-        extra_cols = [c for c in EXTRA_COLS if bound(st.checkbox, c, key=f"show_{c}")]
+            ):
+                rule_horizon = bound(
+                    st.radio,
+                    "Measure the change over",
+                    HORIZONS,
+                    horizontal=True,
+                    key="rule_horizon",
+                    on_change=to_custom,
+                )
+                rules = []
+                for i in range(RULE_SLOTS):
+                    with st.container(horizontal=True, vertical_alignment="bottom"):
+                        measure = bound(
+                            st.selectbox,
+                            f"Condition {i + 1}: metric",
+                            MEASURES,
+                            key=f"rule_{i}_measure",
+                            on_change=to_custom,
+                        )
+                        rule_direction = bound(
+                            st.radio,
+                            f"Condition {i + 1}: direction",
+                            DIRECTIONS,
+                            horizontal=True,
+                            key=f"rule_{i}_direction",
+                            on_change=to_custom,
+                            label_visibility="collapsed",
+                        )
+                    if rule_direction != "Any":
+                        rules.append((measure, rule_direction))
 
-with right.expander(
-    f"**Sort:** {sort_summary}", key="exp_sort", icon=":material/sort:"
-):
-    sort_measure = bound(
-        st.selectbox,
-        "Sort by",
-        MEASURES,
-        key="sort_measure",
-        on_change=to_custom,
-    )
-    sort_value = bound(
-        st.radio,
-        "Value",
-        list(SORT_VALUES),
-        horizontal=True,
-        key="sort_value",
-        on_change=to_custom,
-    )
-    sort_horizon = bound(
-        st.radio,
-        "Horizon",
-        HORIZONS,
-        horizontal=True,
-        disabled=sort_value == "Current",
-        key="sort_horizon",
-        on_change=to_custom,
-    )
-    order = bound(
-        st.radio,
-        "Order",
-        ORDERS,
-        horizontal=True,
-        key="order",
-        on_change=to_custom,
-    )
+        with right:
+            with section(
+                "Choose what columns the table shows",
+                "view_column",
+                "Add topics, pick which past years to compare with, and which "
+                "calculations and extra columns to show.",
+            ):
+                topics = bound(
+                    st.multiselect,
+                    "Topics to show",
+                    MEASURES,
+                    key="topics",
+                    on_change=to_custom,
+                )
+                st.markdown("Compare with")
+                with st.container(horizontal=True):
+                    horizons = [
+                        h
+                        for h in HORIZONS
+                        if bound(
+                            st.checkbox,
+                            f"{horizon_label(h)} ago",
+                            key=f"h_{h}",
+                            on_change=to_custom,
+                        )
+                    ]
+                st.markdown("Calculations")
+                with st.container(horizontal=True):
+                    suffixes = [
+                        suffix
+                        for label, (key, suffix) in CALCULATIONS.items()
+                        if bound(
+                            st.checkbox,
+                            label,
+                            key=key,
+                            disabled=not horizons,
+                            help=(
+                                "Shown for each comparison year checked above."
+                                if label == "Past value"
+                                else None
+                            ),
+                        )
+                    ]
+                st.markdown("Also show")
+                with st.container(horizontal=True):
+                    extra_cols = [
+                        c for c in EXTRA_COLS if bound(st.checkbox, c, key=f"show_{c}")
+                    ]
 
-export_card = right.expander(
-    "**Export:** CSV, Excel or link", key="exp_export", icon=":material/download:"
-)
+            with (
+                right,
+                section(
+                    "Sort the table",
+                    "sort",
+                    "Pick any column in the table to rank by, and which way.",
+                ),
+            ):
+                # Group columns by topic; current enrollment is always shown for context
+                metric_cols = [ENR_NOW]
+                for m in topics:
+                    metric_cols += [f"{m}, {most_recent_year}"] + [
+                        f"{m}, {h}{s}" for h in horizons for s in suffixes
+                    ]
+                metric_cols = list(dict.fromkeys(metric_cols))
+                # A column that's no longer shown can't be sorted on; fall back to enrollment
+                if current("sort_by") not in metric_cols:
+                    st.session_state.sort_by = ENR_NOW
+                sort_by = bound(
+                    st.selectbox,
+                    "Sort districts by",
+                    metric_cols,
+                    key="sort_by",
+                    on_change=to_custom,
+                )
+                order = bound(
+                    st.radio,
+                    "Sort order",
+                    ORDERS,
+                    horizontal=True,
+                    key="order",
+                    on_change=to_custom,
+                )
 
-sort_by = (
-    f"{sort_measure}, {most_recent_year}"
-    if sort_value == "Current"
-    else f"{sort_measure}, {sort_horizon}{SORT_VALUES[sort_value]}"
-)
 
-# Group columns by topic; current enrollment is always shown for context
-metric_cols = [ENR_NOW]
-for m in topics:
-    metric_cols += [f"{m}, {most_recent_year}"] + [
-        f"{m}, {h}{s}" for h in horizons for s in suffixes
-    ]
-metric_cols = list(dict.fromkeys(metric_cols))
-
-view = VIEWS[view_name]
+view = VIEWS.get(view_name)
 rule_cols = [f"{m}, {rule_horizon} change" for m, _ in rules]
 for (_, rule_direction), col in zip(rules, rule_cols):
     df = df.filter(pl.col(col) > 0 if rule_direction == "Up" else pl.col(col) < 0)
+
+# Page order: settings summary and totals (one centered block, left-aligned inside),
+# then the search row and table. The block is filled in after the search box, so it
+# includes the search filter.
+with st.container(horizontal=True, horizontal_alignment="center"):
+    overview_slot = st.container(width="content")
+with st.container(horizontal=True, vertical_alignment="bottom"):
+    search = bound(
+        st.text_input,
+        "Search by district name",
+        key="search",
+        type="search",
+        live="300ms",
+        icon=":material/search:",
+        placeholder="Search by district name",
+        label_visibility="collapsed",
+        width=420,
+    )
+    st.space("stretch")
+    actions_slot = st.container(horizontal=True, width="content")
+if search:
+    df = df.filter(
+        pl.col("Name").str.to_lowercase().str.contains(search.lower(), literal=True)
+    )
 
 # Sort before selecting, so the sort column doesn't have to be shown
 df = df.sort(sort_by, descending=order == "Descending", nulls_last=True)
 shown = df.select(ID_COLS + extra_cols + metric_cols)
 
-with export_card:
+shown_flat = shown  # district type is still plain text here, for export
+
+if "District type" in extra_cols:
+    shown = shown.with_columns(pl.concat_list("District type"))
+
+
+def join_names(items: list[str], noun: str, limit: int = 4) -> str:
+    """ "A", "A and B", "A, B and C"; a count once the list gets long."""
+    if len(items) > limit:
+        return f"{len(items)} {noun}"
+    if len(items) <= 2:
+        return " and ".join(items)
+    return ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def lower_first(text: str) -> str:
+    return text[:1].lower() + text[1:]
+
+
+def sort_phrase() -> str:
+    measure_name, part = sort_by.split(", ", 1)
+    measure = lower_first(measure_name)
+    descending = order == "Descending"
+    if part == most_recent_year:
+        return (
+            f"{'highest' if descending else 'lowest'} {measure} in {most_recent_year}"
+        )
+    horizon, kind = part.split(" ", 1)
+    if kind == "ago":
+        return (
+            f"{'highest' if descending else 'lowest'} {measure} "
+            f"{horizon_label(horizon)} ago"
+        )
+    pct = "% " if kind == "% change" else ""
+    direction = "increase" if descending else "decrease"
+    return f"largest {pct}{direction} in {measure} over {horizon_label(horizon)}"
+
+
+def describe_settings(n_districts: int) -> str:
+    """Every filter, condition and sort that shapes the table, as one sentence."""
+    # Both kinds of regular district read as just "regular"; only one of them is spelled out
+    standalone, union_member = REGULAR_TYPES
+    has_standalone = standalone in selected_types
+    has_union_member = union_member in selected_types
+    kinds = (["regular"] if has_standalone or has_union_member else []) + [
+        t.lower() for t in selected_types if t not in REGULAR_TYPES
+    ]
+    plural = "s" if n_districts != 1 else ""
+    if len(kinds) > 4:
+        text = f"Showing **{n_districts:,} district{plural}** of {len(kinds)} types"
+    else:
+        kind = f"{join_names(kinds, 'types')} " if kinds else ""
+        text = f"Showing **{n_districts:,} {kind}district{plural}**"
+    if has_standalone and not has_union_member:
+        text += " (excluding those that are part of a supervisory union)"
+    elif has_union_member and not has_standalone:
+        text += (
+            " that are part of a supervisory union"
+            if len(kinds) == 1
+            else " (regular ones only where part of a supervisory union)"
+        )
+    if min_enrollment:
+        text += f" with **{min_enrollment:,}+ students**"
+    # Broadest place first; each later one narrows the one before it.
+    # (article, bolded place) so "the" stays outside the bold
+    places = []
+    if selected_states:
+        places.append(("", join_names(selected_states, "states")))
+    if selected_markets:
+        areas = "coverage area" if len(selected_markets) == 1 else "coverage areas"
+        places.append(("the ", f"{join_names(selected_markets, 'markets')} {areas}"))
+    if selected_metros:
+        areas = "metro area" if len(selected_metros) == 1 else "metro areas"
+        places.append(("the ", f"{join_names(selected_metros, 'metro areas')} {areas}"))
+    if selected_counties:
+        places.append(("", join_names(selected_counties, "counties")))
+    for i, (article, place) in enumerate(places):
+        text += f"{' in' if i == 0 else ', within'} {article}**{place}**"
+    if selected_districts:
+        text += f" (**{summarize(selected_districts, 'selected districts', 2)}**)"
+    if search:
+        escaped = "".join(f"\\{c}" if c in "\\*_`[]<>#~|" else c for c in search)
+        text += f' with names matching "**{escaped}**"'
+    if rules:
+        moves = " and ".join(
+            f"{lower_first(m)} {'rose' if d == 'Up' else 'fell'}" for m, d in rules
+        )
+        text += f", where **{moves} over {horizon_label(rule_horizon)}**"
+    return text + f", sorted by **{sort_phrase()}**."
+
+
+# The settings summary gets a row of its own
+with overview_slot:
+    st.markdown(describe_settings(shown.height))
+    st.caption("Statistics and table reflect the current selection.")
+share_query = urlencode(
+    [(k, v) for k in st.query_params for v in st.query_params.get_all(k)]
+)
+base_url = st.context.url or ""
+share_url = f"{base_url}?{share_query}" if share_query else base_url
+
+with (
+    actions_slot,
+    st.popover("Download or share", icon=":material/download:", type="tertiary"),
+):
     all_columns = st.checkbox(
         "Include all columns",
         key="export_all",
@@ -700,7 +853,7 @@ with export_card:
             sort_by, descending=order == "Descending", nulls_last=True
         )
         if all_columns
-        else shown
+        else shown_flat
     )
     file_stem = (
         "school_districts"
@@ -728,41 +881,20 @@ with export_card:
         icon=":material/table_view:",
         width="stretch",
     )
-    st.caption("Link to this view, with the current filters, columns and sort")
-    share_query = urlencode(
-        [(k, v) for k in st.query_params for v in st.query_params.get_all(k)]
-    )
-    base_url = st.context.url or ""
-    st.code(
-        f"{base_url}?{share_query}" if share_query else base_url,
-        language=None,
-        wrap_lines=True,
-    )
+    st.caption("Copy a link to this view, with the current filters, columns and sort")
+    st.code(share_url, language=None, wrap_lines=True)
 
-if "District type" in extra_cols:
-    shown = shown.with_columns(pl.concat_list("District type"))
-
-with st.container(horizontal=True, vertical_alignment="center"):
-    st.caption(
-        "Totals are for districts in filter only. "
-        "Hover over :material/help: on a total for changes and averages.",
-        help="Changes compare only districts that reported in both years. "
-        "Students per teacher is total students divided by total teacher FTEs.",
-    )
-    st.space("stretch")
-    st.button(
-        "Restore to defaults",
-        on_click=restore_defaults,
-        key="restore_defaults",
-        icon=":material/restart_alt:",
-        type="tertiary",
-        help="Reset every setting to its default and clear the link.",
-    )
+with custom_link_slot:
+    st.caption("Copy this link to share every setting below and your location")
+    st.code(share_url, language=None, wrap_lines=True)
 # A tile for the district count and every topic, selected topics first
 tiles = total_tiles(
     df, list(dict.fromkeys(["Enrollment", *topics, *MEASURES])), horizons
 )
-with st.container(horizontal=True, wrap=False, gap="small"):
+with (
+    overview_slot,
+    st.container(horizontal=True, wrap=False, gap="small"),
+):
     for tile, details in tiles:
         with st.container(border=True, width="content"):
             st.markdown(tile, help=details)
