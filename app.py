@@ -78,6 +78,8 @@ TYPE_HELP = "\n".join(
 )
 REGULAR_TYPES = ["Regular", "Regular (union member)"]
 
+CHARTER_TYPES = ["Charter"]
+
 SORT_VALUES = {
     "Current": "",
     "Past": " ago",
@@ -332,7 +334,7 @@ DEFAULTS = {
     "states": [],
     "metros": [],
     "counties": [],
-    "district_types": REGULAR_TYPES,
+    "district_types": REGULAR_TYPES + CHARTER_TYPES,
     "districts": [],
     "min_enrollment": 1_000,
     **{f"show_{c}": False for c in EXTRA_COLS},
@@ -384,7 +386,7 @@ with (
 ):
     st.title("U.S. public school districts", width="content")
     st.markdown(
-        "This app provides enrolllment, employment and operational schools demographics for public school districts, including independent charter schools.",
+        "This app provides enrolllment, employment and operational schools demographics for public school districts, including independent charter districts.",
         # width="content",
     )
 
@@ -744,7 +746,7 @@ with st.container(horizontal=True, vertical_alignment="center"):
     )
     st.space("stretch")
     st.button(
-        "Clear all settings",
+        "Restore to defaults",
         on_click=restore_defaults,
         key="restore_defaults",
         icon=":material/restart_alt:",
