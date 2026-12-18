@@ -705,13 +705,13 @@ with (
                     on_change=to_custom,
                 )
 
-    if any(col for col in metric_cols if "fte" in col.lower()):
+    # if any(col for col in metric_cols if "fte" in col.lower()):
 
-        st.warning(
-            "Staffing data is supressed in the data source due to data quality concerns for Tennessee districts for school years 2025-26 (most recent) and 2024-25 (1 year ago); New Mexico districts for school year 2025-26 (most recent); Illinois districts in school year 2020-21 (5 years ago); Utah in school years 2020-21 (5 years ago) and 2015-16 (10 years ago); Wyoming in school year 2015-16 (10 years ago).",
-            title="Some staffing data (Total FTEs and Teacher FTEs) supressed.",
-            icon=":material/warning:",
-        )
+    st.warning(
+        "Staffing data is supressed in the data source due to data quality concerns for Tennessee districts for school years 2025-26 (most recent) and 2024-25 (1 year ago); New Mexico districts for school year 2025-26 (most recent); Illinois districts in school year 2020-21 (5 years ago); Utah in school years 2020-21 (5 years ago) and 2015-16 (10 years ago); Wyoming in school year 2015-16 (10 years ago).",
+        title="Some staffing data (Total FTEs and Teacher FTEs) supressed.",
+        icon=":material/warning:",
+    )
 
     # The summary sentence and totals share the settings' width and left edge. They're
     # filled in after the search box below, so they include its filter.
