@@ -704,17 +704,16 @@ with (
                     on_change=to_custom,
                 )
 
+    # The summary sentence and totals share the settings' width and left edge. They're
+    # filled in after the search box below, so they include its filter.
+    overview_slot = st.container()
 
 view = VIEWS.get(view_name)
 rule_cols = [f"{m}, {rule_horizon} change" for m, _ in rules]
 for (_, rule_direction), col in zip(rules, rule_cols):
     df = df.filter(pl.col(col) > 0 if rule_direction == "Up" else pl.col(col) < 0)
 
-# Page order: settings summary and totals (one centered block, left-aligned inside),
-# then the search row and table. The block is filled in after the search box, so it
-# includes the search filter.
-with st.container(horizontal=True, horizontal_alignment="center"):
-    overview_slot = st.container(width="content")
+# Search row and table come after the summary and totals (see overview_slot)
 with st.container(horizontal=True, vertical_alignment="bottom"):
     search = bound(
         st.text_input,
@@ -832,7 +831,10 @@ def describe_settings(n_districts: int) -> str:
 # The settings summary gets a row of its own
 with overview_slot:
     st.markdown(describe_settings(shown.height))
-    st.caption("Statistics and table reflect the current selection.")
+    st.caption(
+        "Statistics and table reflect the current selection. "
+        "Hover on :material/help: for more statistics."
+    )
 share_query = urlencode(
     [(k, v) for k in st.query_params for v in st.query_params.get_all(k)]
 )
